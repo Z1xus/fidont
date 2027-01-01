@@ -46,4 +46,6 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.zxing)
     implementation(libs.sqldelight.android)
+    testImplementation(libs.junit)
+    testImplementation(libs.sqldelight.sqlite)
 }

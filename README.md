@@ -28,6 +28,11 @@ There is no sync, so if you lose the phone or remove the screen lock they are GO
 Needs Android 12 or newer. The on-device passkey provider needs Android 14 or newer.
 Grab the APK from [releases](https://github.com/Z1xus/fidont/releases) and install it.
 
+## Android key attestation
+
+When a site asks the on-device passkey provider for `direct` attestation, fidont can prove that the new key was made in the phone's secure hardware. It asks you first, because the proof also reveals the app, security patch level and verified boot state.  
+You can skip it, but the site may then reject the passkey. This does not work with [backup](#backup) on, because those keys are made outside the secure hardware.
+
 ## Dongle
 
 The dongle is an ESP32-S3 board that shows up as a USB security key and passes every request to the phone over Bluetooth.  

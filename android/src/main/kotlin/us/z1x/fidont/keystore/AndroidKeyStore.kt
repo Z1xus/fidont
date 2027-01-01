@@ -4,13 +4,16 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.KeyProtection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import us.z1x.fidont.BackupEntry
+import us.z1x.fidont.BuildConfig
 import us.z1x.fidont.R
 import us.z1x.fidont.cbor.Cbor
+import us.z1x.fidont.ctap2.AttestedKey
 import us.z1x.fidont.ctap2.KeyStore
 import us.z1x.fidont.ecdhGenerate
 import us.z1x.fidont.encodeAutomaticBackup
@@ -21,6 +24,7 @@ import us.z1x.fidont.store.Credential
 import us.z1x.fidont.ui.PromptActivity
 import us.z1x.fidont.wrapBackupKey
 import java.io.File
+import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -28,6 +32,8 @@ import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.Signature
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
@@ -48,6 +54,10 @@ private const val POINT_SIZE = 65
 private const val SECRET_SIZE = 32
 private const val IV_SIZE = 12
 private const val TAG_BITS = 128
+
+internal class AttestationUnavailable(
+    cause: Throwable? = null,
+) : GeneralSecurityException(cause)
 
 class AndroidKeyStore(
     private val context: Context,
@@ -78,26 +88,69 @@ class AndroidKeyStore(
                     generateKeyPair().also { restore(id, it.private.encoded, it.public.encoded, random(SECRET_SIZE)) }
                 }
             } else {
-                val alias = id.toHexString()
-                KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, PROVIDER).run {
-                    init(KeyGenParameterSpec.Builder(alias + SECRET, KeyProperties.PURPOSE_SIGN).setIsStrongBoxBacked(strongBox).build())
-                    generateKey()
-                }
-                KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).run {
-                    initialize(
-                        KeyGenParameterSpec
-                            .Builder(alias, KeyProperties.PURPOSE_SIGN)
-                            .setAlgorithmParameterSpec(ECGenParameterSpec(CURVE))
-                            .setDigests(KeyProperties.DIGEST_SHA256)
-                            .setUserAuthenticationRequired(true)
-                            .setUserAuthenticationParameters(0, AUTHENTICATORS)
-                            .setIsStrongBoxBacked(strongBox)
-                            .build(),
-                    )
-                    generateKeyPair()
-                }
+                hardwarePair(id, null)
             }
         return point(pair.public)
+    }
+
+    private fun hardwarePair(
+        id: ByteArray,
+        challenge: ByteArray?,
+    ): KeyPair {
+        val alias = id.toHexString()
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, PROVIDER).run {
+            init(KeyGenParameterSpec.Builder(alias + SECRET, KeyProperties.PURPOSE_SIGN).setIsStrongBoxBacked(strongBox).build())
+            generateKey()
+        }
+        return KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).run {
+            initialize(
+                KeyGenParameterSpec
+                    .Builder(alias, KeyProperties.PURPOSE_SIGN)
+                    .apply { if (challenge != null) setAttestationChallenge(challenge) }
+                    .setAlgorithmParameterSpec(ECGenParameterSpec(CURVE))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setUserAuthenticationRequired(true)
+                    .setUserAuthenticationParameters(0, AUTHENTICATORS)
+                    .setIsStrongBoxBacked(strongBox)
+                    .build(),
+            )
+            generateKeyPair()
+        }
+    }
+
+    override fun generateAttested(
+        id: ByteArray,
+        clientDataHash: ByteArray,
+    ): AttestedKey? {
+        if (!secure || backup) throw AttestationUnavailable()
+        require(clientDataHash.size == 32)
+        try {
+            val pair = hardwarePair(id, clientDataHash)
+            val factory = KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER)
+            val info = factory.getKeySpec(pair.private, KeyInfo::class.java)
+            val level =
+                when (info.securityLevel) {
+                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox"
+                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE"
+                    else -> throw GeneralSecurityException("The key is not in secure hardware")
+                }
+            val chain = store.getCertificateChain(id.toHexString()).orEmpty()
+            val leaf = chain.firstOrNull() as? X509Certificate
+            if (chain.size < 2 || leaf == null ||
+                leaf.getExtensionValue("1.3.6.1.4.1.11129.2.1.17") == null ||
+                !leaf.publicKey.encoded.contentEquals(pair.public.encoded)
+            ) {
+                throw CertificateException("Missing or mismatched Android key attestation")
+            }
+            // The relying party independently verifies the chain, challenge and key authorizations.
+            if (BuildConfig.DEBUG) {
+                android.util.Log.i("FidontAttestation", "Generated $level key with ${chain.size} certificates")
+            }
+            return AttestedKey(point(pair.public), chain.map { it.encoded })
+        } catch (failure: Exception) {
+            runCatching { delete(id) }
+            throw AttestationUnavailable(failure)
+        }
     }
 
     override fun publicKey(id: ByteArray): ByteArray? = store.getCertificate(id.toHexString())?.publicKey?.let(::point)

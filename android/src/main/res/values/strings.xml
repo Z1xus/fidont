@@ -244,4 +244,11 @@
     <string name="licenses_firmware">Dongle firmware</string>
     <string name="licenses_relay">Relay</string>
     <string name="licenses_helper">Helper</string>
+
+    <string name="attestation_title">Share Android key attestation?</string>
+    <string name="attestation_message">%1$s (via %2$s) requests proof of hardware key generation. Sharing can reveal the app, security patch level and verified boot state. If you skip sharing, registration will continue but the site may reject the passkey.</string>
+    <string name="attestation_share">Share</string>
+    <string name="attestation_skip">Skip sharing</string>
+    <string name="attestation_failed">Couldn\'t create an attested key. Try again, or skip sharing.</string>
+    <string name="key_operation_failed">Android Keystore couldn\'t complete the operation. Try again.</string>
 </resources>

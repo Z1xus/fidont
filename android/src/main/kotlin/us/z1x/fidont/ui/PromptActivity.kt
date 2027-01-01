@@ -11,12 +11,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -42,6 +46,11 @@ private sealed class Request {
     class Choose(
         val credentials: List<Credential>,
     ) : Request()
+
+    class Attest(
+        val rpId: String,
+        val caller: String,
+    ) : Request()
 }
 
 class PromptActivity : ComponentActivity() {
@@ -56,6 +65,7 @@ class PromptActivity : ComponentActivity() {
         when (request) {
             is Request.Authenticate -> authenticate(request)
             is Request.Choose -> setContent { AppTheme { Chooser(request) } }
+            is Request.Attest -> setContent { AppTheme { Attestation(request) } }
         }
     }
 
@@ -115,6 +125,27 @@ class PromptActivity : ComponentActivity() {
         }
     }
 
+    // dismissing cancels the registration, skipping continues it with self attestation
+    @Composable
+    private fun Attestation(request: Request.Attest) {
+        AlertDialog(
+            onDismissRequest = { request.result.complete(null) },
+            title = { Text(stringResource(R.string.attestation_title)) },
+            text = {
+                Text(
+                    stringResource(R.string.attestation_message, request.rpId, request.caller),
+                    Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { request.result.complete(false) }) { Text(stringResource(R.string.attestation_skip)) }
+            },
+            confirmButton = {
+                TextButton(onClick = { request.result.complete(true) }) { Text(stringResource(R.string.attestation_share)) }
+            },
+        )
+    }
+
     companion object {
         private val mutex = Mutex()
         private var request: Request? = null
@@ -144,6 +175,12 @@ class PromptActivity : ComponentActivity() {
             context: Context,
             credentials: List<Credential>,
         ): Credential? = show(context, Request.Choose(credentials)) as Credential?
+
+        suspend fun confirmAttestation(
+            context: Context,
+            rpId: String,
+            caller: String,
+        ): Boolean? = show(context, Request.Attest(rpId, caller)) as Boolean?
 
         private suspend fun show(
             context: Context,

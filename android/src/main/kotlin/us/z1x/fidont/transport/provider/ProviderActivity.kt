@@ -3,12 +3,16 @@ package us.z1x.fidont.transport.provider
 import android.content.Intent
 import android.os.Bundle
 import android.util.Base64
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialUnknownException
+import androidx.credentials.exceptions.GetCredentialUnknownException
 import androidx.credentials.provider.CallingAppInfo
 import androidx.credentials.provider.PendingIntentHandler
 import androidx.credentials.provider.ProviderCreateCredentialRequest
@@ -20,12 +24,17 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import us.z1x.fidont.BuildConfig
+import us.z1x.fidont.R
 import us.z1x.fidont.app
-import us.z1x.fidont.cbor.Cbor
 import us.z1x.fidont.ctap2.CtapException
 import us.z1x.fidont.ctap2.ES256
 import us.z1x.fidont.ctap2.UNSUPPORTED_ALGORITHM
+import us.z1x.fidont.keystore.AttestationUnavailable
 import us.z1x.fidont.sha256
+import us.z1x.fidont.ui.PromptActivity
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 
 private const val CREATE = "webauthn.create"
 private const val GET = "webauthn.get"
@@ -51,10 +60,16 @@ class ProviderActivity : ComponentActivity() {
         val result = Intent()
         try {
             when {
-                create != null -> PendingIntentHandler.setCreateCredentialResponse(result, create(create))
+                create != null -> PendingIntentHandler.setCreateCredentialResponse(result, create(create) ?: return null)
                 get != null -> PendingIntentHandler.setGetCredentialResponse(result, get(get))
                 else -> return null
             }
+        } catch (error: AttestationUnavailable) {
+            return keyError(create != null, R.string.attestation_failed, error)
+        } catch (error: GeneralSecurityException) {
+            return keyError(create != null, R.string.key_operation_failed, error)
+        } catch (error: ProviderException) {
+            return keyError(create != null, R.string.key_operation_failed, error)
         } catch (_: CtapException) {
             return null
         } catch (_: JSONException) {
@@ -68,37 +83,69 @@ class ProviderActivity : ComponentActivity() {
         return result
     }
 
-    private suspend fun create(request: ProviderCreateCredentialRequest): CreatePublicKeyCredentialResponse {
+    // the caller may not show the error, so tell the user as well
+    private suspend fun keyError(
+        creating: Boolean,
+        message: Int,
+        error: Exception,
+    ): Intent {
+        Log.w("FidontProvider", "Keystore operation failed", error)
+        val result = Intent()
+        val text = getString(message)
+        withContext(Dispatchers.Main) { Toast.makeText(applicationContext, text, Toast.LENGTH_LONG).show() }
+        if (creating) {
+            PendingIntentHandler.setCreateCredentialException(result, CreateCredentialUnknownException(text))
+        } else {
+            PendingIntentHandler.setGetCredentialException(result, GetCredentialUnknownException(text))
+        }
+        return result
+    }
+
+    private suspend fun create(request: ProviderCreateCredentialRequest): CreatePublicKeyCredentialResponse? {
         val call = request.callingRequest as CreatePublicKeyCredentialRequest
         val options = JSONObject(call.requestJson)
         val user = options.getJSONObject("user")
-        val exclude = options.optJSONArray("excludeCredentials") ?: JSONArray()
+        val excluded = options.optJSONArray("excludeCredentials") ?: JSONArray()
+        val exclude = (0 until excluded.length()).map { decode(excluded.getJSONObject(it).getString("id")) }
         val algorithms = options.getJSONArray("pubKeyCredParams")
         if ((0 until algorithms.length()).none { algorithms.getJSONObject(it).getLong("alg") == ES256 }) {
             throw CtapException(UNSUPPORTED_ALGORITHM)
         }
         val (clientData, clientDataHash) =
             clientData(CREATE, options.getString("challenge"), request.callingAppInfo, call.clientDataHash)
+        val rpId = options.getJSONObject("rp").getString("id")
+        val formats = options.optJSONArray("attestationFormats") ?: JSONArray()
+        val preference = options.optString("attestation")
+        // do not ask about a registration that fails anyway
+        val offer =
+            offerAndroidKey(preference, List(formats.length()) { formats.getString(it) }, app.keys.backup) &&
+                app.keys.secure &&
+                !app.authenticator.excluded(rpId, exclude)
+        val attest =
+            if (offer) {
+                PromptActivity.confirmAttestation(this, rpId, request.callingAppInfo.packageName) ?: return null
+            } else {
+                false
+            }
+        if (BuildConfig.DEBUG) {
+            Log.i("FidontAttestation", "Registration: direct=${preference == "direct"}, offer=$offer, share=$attest")
+        }
         val registration =
             app.authenticator.register(
                 clientDataHash = clientDataHash,
-                rpId = options.getJSONObject("rp").getString("id"),
+                rpId = rpId,
+                androidKey = attest,
                 userId = decode(user.getString("id")),
                 userName = user.getString("name"),
                 displayName = user.optString("displayName"),
                 discoverable = true,
-                exclude = (0 until exclude.length()).map { decode(exclude.getJSONObject(it).getString("id")) },
+                exclude = exclude,
             )
-        val attestation =
-            mapOf(
-                "fmt" to "packed",
-                "attStmt" to mapOf("alg" to ES256, "sig" to registration.signature),
-                "authData" to registration.authData,
-            )
+        val attestation = encodeAttestation(registration.authData, registration.signature, registration.certificateChain)
         val response =
             JSONObject()
                 .put("clientDataJSON", encode(clientData))
-                .put("attestationObject", encode(Cbor.encode(attestation)))
+                .put("attestationObject", encode(attestation))
                 .put("authenticatorData", encode(registration.authData))
                 .put("publicKey", encode(SPKI_HEADER + registration.publicKey))
                 .put("publicKeyAlgorithm", ES256)
