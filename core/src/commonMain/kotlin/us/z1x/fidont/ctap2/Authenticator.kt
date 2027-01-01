@@ -80,6 +80,7 @@ class Registration(
     val publicKey: ByteArray,
     val authData: ByteArray,
     val signature: ByteArray,
+    val certificateChain: List<ByteArray>? = null,
 )
 
 class Assertion(
@@ -179,6 +180,11 @@ class Authenticator(
             byteArrayOf(INVALID_CBOR.toByte())
         }
 
+    fun excluded(
+        rpId: String,
+        exclude: List<ByteArray>,
+    ): Boolean = known(rpId, exclude).isNotEmpty()
+
     suspend fun register(
         clientDataHash: ByteArray,
         rpId: String,
@@ -188,10 +194,18 @@ class Authenticator(
         discoverable: Boolean,
         exclude: List<ByteArray>,
         secret: Boolean = false,
+        androidKey: Boolean = false,
     ): Registration {
-        if (known(rpId, exclude).isNotEmpty()) throw CtapException(CREDENTIAL_EXCLUDED)
+        if (excluded(rpId, exclude)) throw CtapException(CREDENTIAL_EXCLUDED)
         val credential = Credential(random(CREDENTIAL_ID_SIZE), rpId, userId, userName, displayName, discoverable)
-        val publicKey = keys.generate(credential.id) ?: throw CtapException(OPERATION_DENIED)
+        val attested =
+            if (androidKey) {
+                require(clientDataHash.size == 32)
+                keys.generateAttested(credential.id, clientDataHash) ?: throw CtapException(OPERATION_DENIED)
+            } else {
+                null
+            }
+        val publicKey = attested?.publicKey ?: keys.generate(credential.id) ?: throw CtapException(OPERATION_DENIED)
         val authData =
             sha256(rpId.encodeToByteArray()) +
                 byteArrayOf((USER_PRESENT or USER_VERIFIED or ATTESTED or if (secret) EXTENSIONS else 0).toByte()) +
@@ -201,11 +215,13 @@ class Authenticator(
                 credential.id +
                 Cbor.encode(cose(publicKey, ES256)) +
                 if (secret) Cbor.encode(mapOf(HMAC_SECRET to true)) else ByteArray(0)
-        val signature = keys.sign(credential, authData + clientDataHash, registering = true)
-        if (signature == null) {
-            keys.delete(credential.id)
-            throw CtapException(OPERATION_DENIED)
-        }
+        val signature =
+            try {
+                keys.sign(credential, authData + clientDataHash, registering = true) ?: throw CtapException(OPERATION_DENIED)
+            } catch (failure: Throwable) {
+                keys.delete(credential.id)
+                throw failure
+            }
         if (discoverable) {
             credentials
                 .discoverable(rpId)
@@ -214,7 +230,7 @@ class Authenticator(
                 .forEach(::remove)
         }
         credentials.insert(credential)
-        return Registration(credential, publicKey, authData, signature)
+        return Registration(credential, publicKey, authData, signature, attested?.certificateChain)
     }
 
     suspend fun assert(
